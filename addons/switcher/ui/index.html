@@ -1,0 +1,117 @@
+  <div id="workspace-switcher" class="workspace" role="tabpanel">
+  <div id="tab-switcher" class="tab-content active" role="tabpanel">
+    <div class="panel">
+      <div class="panel-head">
+        <div>
+          <h2 class="section-title">Свитчер раскладки</h2>
+          <p class="section-desc">Автоматическое исправление слов, набранных не в той раскладке</p>
+        </div>
+        <div class="switcher-head-actions">
+          <span class="vbadge muted" id="switcherStatusBadge">Выключен</span>
+          <label class="switch">
+            <input type="checkbox" id="switcherEnabled">
+            <span class="switch-track"><span class="switch-thumb"></span></span>
+            <span id="switcherEnabledLabel">Выключен</span>
+          </label>
+        </div>
+      </div>
+
+      <div class="switcher-body">
+        <p class="hint" style="margin:0;">
+          Свитчер работает автоматически: исправляет слова по словарю сразу после пробела, а <b>Double Shift</b> переводит последнее слово или выделенный текст в любом случае.
+          Системное сочетание Windows (Alt + Shift или Win + Space) свитчер не перехватывает.
+        </p>
+
+        <div class="field">
+          <label class="field-label" for="switcherException">Исключения</label>
+          <div class="inline-field actions-wrap">
+            <input class="input" type="text" id="switcherException" placeholder="Имя процесса, например cs2.exe">
+            <button class="btn btn-secondary" type="button" id="switcherAddException">
+              <svg class="icon"><use href="#i-plus"></use></svg>
+              Добавить
+            </button>
+            <button class="btn btn-secondary" type="button" id="switcherPickProcess" aria-expanded="false">
+              <svg class="icon"><use href="#i-list"></use></svg>
+              Выбрать из списка
+            </button>
+          </div>
+          <div class="process-picker" id="switcherProcessPicker" hidden>
+            <div class="process-picker-search">
+              <svg class="icon"><use href="#i-search"></use></svg>
+              <input class="input" type="text" id="switcherProcessFilter" placeholder="Поиск процесса..." autocomplete="off">
+            </div>
+            <div class="process-list" id="switcherProcessList"></div>
+          </div>
+          <div class="exception-list list-compact" id="switcherExceptions"></div>
+          <p class="hint">Double Shift конвертирует последнее слово или выделенный текст. В приложениях из списка свитчер не работает.</p>
+        </div>
+
+        <div class="field">
+          <label class="field-label" for="switcherWordException">Слова-исключения</label>
+          <div class="inline-field actions-wrap">
+            <input class="input" type="text" id="switcherWordException" placeholder="Слово, которое не нужно исправлять">
+            <button class="btn btn-secondary" type="button" id="switcherAddWordException">
+              <svg class="icon"><use href="#i-plus"></use></svg>
+              Добавить
+            </button>
+          </div>
+          <div class="exception-list list-compact" id="switcherWordExceptions"></div>
+          <p class="hint">Эти слова свитчер не исправляет. Если автозамена ошиблась, нажмите Backspace дважды сразу после неё — появится предложение добавить слово сюда.</p>
+        </div>
+
+        <div class="field">
+          <span class="field-label">Пользовательский словарь</span>
+          <p class="hint">Слова, которых нет в базовых словарях. После Double Shift программа предложит добавить переведённую пару; добавленные слова участвуют в автозамене.</p>
+          <div class="custom-dict-grid">
+            <div class="custom-dict-column">
+              <span class="custom-dict-title">Русские слова</span>
+              <div class="inline-field actions-wrap">
+                <input class="input" type="text" id="customDictRuInput" placeholder="Русское слово" autocomplete="off">
+                <button class="btn btn-secondary" type="button" id="customDictRuAdd">
+                  <svg class="icon"><use href="#i-plus"></use></svg>
+                  Добавить
+                </button>
+              </div>
+            </div>
+            <div class="custom-dict-column">
+              <span class="custom-dict-title">Английские слова</span>
+              <div class="inline-field actions-wrap">
+                <input class="input" type="text" id="customDictEnInput" placeholder="English word" autocomplete="off">
+                <button class="btn btn-secondary" type="button" id="customDictEnAdd">
+                  <svg class="icon"><use href="#i-plus"></use></svg>
+                  Добавить
+                </button>
+              </div>
+            </div>
+          </div>
+          <div class="exception-list list-bounded list-compact" id="customDictList"></div>
+        </div>
+
+        <div class="field" id="customSuggestionsField" hidden>
+          <div class="field-head">
+            <span class="field-label">Предложения словаря</span>
+            <span class="hint" id="customSuggestionsCount"></span>
+            <button class="btn btn-ghost btn-sm" type="button" id="customSuggestionsAddAll">Добавить все</button>
+          </div>
+          <div class="exception-list list-bounded list-compact" id="customSuggestionsList"></div>
+          <p class="hint">Слова переведены, но их нет в словарях. «Добавить» сохранит перевод, «Скрыть» — больше не предлагать.</p>
+        </div>
+
+        <div class="field" id="customDeclinedField" hidden>
+          <div class="field-head">
+            <span class="field-label">Отклонённые предложения</span>
+            <span class="hint" id="declinedWordsHint"></span>
+            <button class="btn btn-ghost btn-sm" type="button" id="clearDeclinedWordsBtn" title="Убрать все отказы">Очистить</button>
+          </div>
+          <div class="exception-list list-bounded list-compact" id="declinedList"></div>
+          <p class="hint">Нажмите «Вернуть», чтобы снять отказ и снова получать это предложение.</p>
+        </div>
+
+        <div class="notice">
+          <svg class="icon"><use href="#i-alert"></use></svg>
+          <span id="switcherNotice">Свитчер выключен. Включите его, чтобы слова, набранные не в той раскладке, исправлялись автоматически.</span>
+        </div>
+      </div>
+    </div>
+  </div>
+  </div>

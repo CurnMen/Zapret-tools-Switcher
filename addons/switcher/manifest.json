@@ -1,0 +1,10 @@
+{
+  "id": "switcher",
+  "name": "Свитчер раскладки",
+  "description": "Автоправка слов, набранных не в той раскладке: Double Shift, словари, исключения и предложения.",
+  "version": "1.0.0",
+  "icon": "icon.svg",
+  "ui": "ui/index.html",
+  "script": "ui/panel.js",
+  "backend": "backend/switcher-addon.exe"
+}
