@@ -495,6 +495,11 @@ fn run_switcher_listener(shared: Arc<Mutex<SwitcherState>>, app: tauri::AppHandl
     use rdev::{EventType, Key};
 
     let suppress_until = Arc::new(AtomicU64::new(0));
+    // Живая правка применяется только после короткой паузы в наборе.
+    // Номер последней клавиши пользователя отменяет отложенную правку,
+    // а исправленное слово хук забирает в буфер при следующей клавише.
+    let live_seq = Arc::new(AtomicU64::new(0));
+    let live_result: Arc<Mutex<Option<(String, bool)>>> = Arc::new(Mutex::new(None));
 
     // Буфер слова и состояние модификаторов живут прямо в замыкании:
     // rdev::listen принимает FnMut, поэтому мьютекс здесь не нужен.
@@ -525,12 +530,26 @@ fn run_switcher_listener(shared: Arc<Mutex<SwitcherState>>, app: tauri::AppHandl
     let shared_cb = Arc::clone(&shared);
     // Клон для замыкания: сам `app` нужен после rdev::listen для события об ошибке.
     let app_cb = app.clone();
+    let live_seq_cb = Arc::clone(&live_seq);
+    let live_result_cb = Arc::clone(&live_result);
 
     let result = rdev::listen(move |event| {
         let suppressed = now_ms() < suppress_cb.load(Ordering::SeqCst);
 
         match event.event_type {
             EventType::KeyPress(key) => {
+                // Предыдущая живая правка уже на экране — буфер слова
+                // должен описывать исправленное слово, а не старое.
+                if let Some((fixed, fixed_russian)) =
+                    live_result_cb.lock().ok().and_then(|mut slot| slot.take())
+                {
+                    word = fixed;
+                    word_russian = fixed_russian;
+                }
+                // Новая клавиша пользователя отменяет отложенную правку.
+                if !suppressed {
+                    live_seq_cb.fetch_add(1, Ordering::SeqCst);
+                }
                 // Модификаторы обновляем даже во время подавления, иначе после
                 // инжекции клавиш состояние может «залипнуть».
                 match key {
@@ -716,16 +735,15 @@ fn run_switcher_listener(shared: Arc<Mutex<SwitcherState>>, app: tauri::AppHandl
                         }
                         if word.chars().count() < 64 {
                             word.push(ch);
-                            if try_live_layout_fix(
-                                &mut word,
-                                &mut word_russian,
+                            try_live_layout_fix(
+                                &word,
+                                word_russian,
                                 &shared_cb,
                                 &suppress_cb,
                                 &app_cb,
-                            ) {
-                                last_word = None;
-                                last_word_followed_by_space = false;
-                            }
+                                &live_seq_cb,
+                                &live_result_cb,
+                            );
                         }
                     }
                     None => {
@@ -883,16 +901,31 @@ fn handle_finished_word(
     Some(corrected)
 }
 
-/// Пытается исправить слово, пока пользователь ещё печатает. Если слово
-/// заменено, буфер и язык слова обновляются, чтобы следующие буквы
-/// дописывались уже в новом языке.
+/// Пауза в наборе перед применением живой правки.
+///
+/// Если пользователь печатает дальше, правку отменяем: иначе Backspace'ы
+/// удалят уже не те символы, а вставленное слово окажется посреди нового
+/// (при быстром наборе «яндекс» в чужой раскладке превращался в «zксянд»).
+const LIVE_FIX_PAUSE_MS: u64 = 150;
+
+/// Правка ещё актуальна: с момента планирования пользователь не нажал
+/// ни одной клавиши (номер нажатия не изменился).
+fn live_fix_is_current(seq_at_schedule: u64, current_seq: u64) -> bool {
+    seq_at_schedule == current_seq
+}
+
+/// Планирует живую правку раскладки, пока пользователь ещё печатает.
+/// Замена выполняется в фоновом потоке после паузы в наборе; буфер слова
+/// обновляется только при реально применённой правке — через `live_result`.
 fn try_live_layout_fix(
-    word: &mut String,
-    word_russian: &mut bool,
+    word: &str,
+    word_russian: bool,
     shared: &Arc<Mutex<SwitcherState>>,
     suppress_until: &Arc<AtomicU64>,
     app: &tauri::AppHandle,
-) -> bool {
+    live_seq: &Arc<AtomicU64>,
+    live_result: &Arc<Mutex<Option<(String, bool)>>>,
+) {
     let (enabled, exclusions, word_exclusions, custom_ru, custom_en) = {
         let s = lock_switcher(shared);
         (
@@ -904,26 +937,26 @@ fn try_live_layout_fix(
         )
     };
     if !enabled {
-        return false;
+        return;
     }
     let active_process = get_active_process_name();
     if let Some(active) = active_process.as_deref() {
         if exclusions.iter().any(|ex| exclusion_matches(active, ex)) {
-            return false;
+            return;
         }
     }
     let Some(dicts) = DICTIONARIES.get().and_then(|d| d.as_ref()) else {
-        return false;
+        return;
     };
     let Some(fix) = detect_live_layout_mistake(
         word,
-        *word_russian,
+        word_russian,
         dicts,
         &custom_ru,
         &custom_en,
         &word_exclusions,
     ) else {
-        return false;
+        return;
     };
 
     // Та же защита от «мигания», что и при правке готового слова.
@@ -936,40 +969,50 @@ fn try_live_layout_fix(
             active_process.as_deref().unwrap_or("?"),
             layout_diagnostics()
         ));
-        return false;
+        return;
     }
 
-    switcher_log(format!(
-        "live fix: word={} -> {} word_russian={} to_russian={} process='{}' | {}",
-        word_for_log(word, cfg!(debug_assertions)),
-        word_for_log(&fix.corrected, cfg!(debug_assertions)),
-        *word_russian,
-        fix.to_russian,
-        active_process.as_deref().unwrap_or("?"),
-        layout_diagnostics()
-    ));
-
-    let my_suppress = suppress_for(suppress_until, 400);
-    let suppress_worker = Arc::clone(suppress_until);
+    let seq = live_seq.load(Ordering::SeqCst);
+    let word_log = word_for_log(word, cfg!(debug_assertions));
+    let corrected_log = word_for_log(&fix.corrected, cfg!(debug_assertions));
+    let from_russian = word_russian;
     let paste = fix.corrected.clone();
     let typed_len = fix.typed_len;
     let to_russian = fix.to_russian;
-    let corrected = fix.corrected.clone();
-    let typed_word = word.clone();
+    let corrected = fix.corrected;
+    let typed_word = word.to_string();
+    let suppress_worker = Arc::clone(suppress_until);
     let app_worker = app.clone();
+    let live_seq_worker = Arc::clone(live_seq);
+    let live_result_worker = Arc::clone(live_result);
     std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(LIVE_FIX_PAUSE_MS));
+        if !live_fix_is_current(seq, live_seq_worker.load(Ordering::SeqCst)) {
+            // Пользователь печатает дальше: следующая буква даст новый
+            // кандидат уже для более длинного слова.
+            return;
+        }
+        switcher_log(format!(
+            "live fix: word={} -> {} word_russian={} to_russian={} process='{}' | {}",
+            word_log,
+            corrected_log,
+            from_russian,
+            to_russian,
+            get_active_process_name().as_deref().unwrap_or("?"),
+            layout_diagnostics()
+        ));
+        let my_suppress = suppress_for(&suppress_worker, 500);
         let applied = replace_word_live(typed_len, &paste, to_russian);
         if applied {
             remember_correction(typed_word);
+            if let Ok(mut slot) = live_result_worker.lock() {
+                *slot = Some((corrected, to_russian));
+            }
         } else {
             notify_clipboard_failure(&app_worker);
         }
         end_suppression(&suppress_worker, my_suppress, if applied { 120 } else { 0 });
     });
-
-    *word = corrected;
-    *word_russian = to_russian;
-    true
 }
 
 /// Слово для журнала: в релизе содержимое не пишем, только длину.
@@ -2591,6 +2634,16 @@ mod switcher_tests {
         let fix = detect_live_layout_mistake("ghbd", false, &small, &custom_ru, &[], &[])
             .expect("custom привет must allow ghbd");
         assert_eq!(fix.corrected, "прив");
+    }
+
+    #[test]
+    fn live_fix_is_cancelled_when_typing_continues() {
+        // Пока поток живой правки спит, пользователь не нажал клавиш —
+        // правку можно применять.
+        assert!(live_fix_is_current(5, 5));
+        // Новая клавиша отменяет правку: иначе Backspace'ы удалят лишнее
+        // и слово на экране перемешается («яндекс» → «zксянд»).
+        assert!(!live_fix_is_current(5, 6));
     }
 
     #[test]

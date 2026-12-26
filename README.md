@@ -7,7 +7,7 @@
 
 ## Скачать
 
-Готовый пакет лежит в разделе [Releases](../../releases/latest) (`switcher-addon-1.0.0.zip`). Скачайте zip и в хабе Zapret Tools нажмите
+Готовый пакет лежит в разделе [Releases](../../releases/latest) (`switcher-addon-1.0.1.zip`). Скачайте zip и в хабе Zapret Tools нажмите
 «Установить аддон».
 
 ## Сборка пакета
@@ -18,5 +18,5 @@ python scripts/package-addons.py
 ```
 
 Готовый zip появится в `dist/addons/switcher-addon-<версия>.zip`.
-Выпуск релиза: поставьте тег версии и запушьте его (`git tag v1.0.0 && git push origin v1.0.0`).
+Выпуск релиза: поставьте тег версии и запушьте его (`git tag v1.0.1 && git push origin v1.0.1`).
 Workflow `.github/workflows/release.yml` прогонит тесты, соберёт zip и опубликует релиз.
