@@ -2,7 +2,7 @@
   "id": "switcher",
   "name": "Свитчер раскладки",
   "description": "Автоправка слов, набранных не в той раскладке: Double Shift, словари, исключения и предложения.",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "icon": "icon.svg",
   "ui": "ui/index.html",
   "script": "ui/panel.js",

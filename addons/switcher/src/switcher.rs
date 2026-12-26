@@ -476,19 +476,68 @@ impl Drop for SwitcherStartedGuard {
     }
 }
 
-/// Начальное состояние CapsLock: если он был включён до запуска свитчера,
-/// иначе регистр записанных слов и Double Shift считались бы неверно.
+/// Shift физически зажат прямо сейчас.
+///
+/// Регистр буквы берём из системы, а не из собственного счётчика хука:
+/// низкоуровневый хук может пропустить keyup (переключение рабочего стола,
+/// UAC, переназначение клавиш), и «залипший» Shift превращал бы обычные
+/// строчные буквы в заглавные.
 #[cfg(windows)]
-fn initial_caps_lock() -> bool {
-    use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CAPITAL};
+fn shift_is_held_now() -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 
-    // SAFETY: GetKeyState только читает состояние клавиши.
-    unsafe { (GetKeyState(VK_CAPITAL.0 as i32) & 1) != 0 }
+    // SAFETY: GetAsyncKeyState только читает состояние клавиатуры.
+    unsafe { (GetAsyncKeyState(VK_SHIFT_KEY) as u16 & 0x8000) != 0 }
 }
 
 #[cfg(not(windows))]
-fn initial_caps_lock() -> bool {
+fn shift_is_held_now() -> bool {
     false
+}
+
+/// CapsLock включён прямо сейчас (младший бит — состояние переключателя).
+///
+/// Так же не зависим от того, увидел ли хук нажатие CapsLock: состояние
+/// читается заново на каждой букве.
+#[cfg(windows)]
+fn caps_lock_is_on() -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CAPITAL};
+
+    // SAFETY: GetAsyncKeyState только читает состояние клавиатуры.
+    unsafe { (GetAsyncKeyState(VK_CAPITAL.0 as i32) & 1) != 0 }
+}
+
+#[cfg(not(windows))]
+fn caps_lock_is_on() -> bool {
+    false
+}
+
+/// Две клавиши Shift: отпускание одной не должно гасить другую.
+#[derive(Default)]
+struct ShiftKeys {
+    left: bool,
+    right: bool,
+}
+
+impl ShiftKeys {
+    /// Отмечает нажатие; `true` — автоповтор или второй Shift уже зажат.
+    fn press(&mut self, left: bool) -> bool {
+        let repeat = self.left || self.right;
+        if left {
+            self.left = true;
+        } else {
+            self.right = true;
+        }
+        repeat
+    }
+
+    fn release(&mut self, left: bool) {
+        if left {
+            self.left = false;
+        } else {
+            self.right = false;
+        }
+    }
 }
 
 fn run_switcher_listener(shared: Arc<Mutex<SwitcherState>>, app: tauri::AppHandle) {
@@ -505,13 +554,10 @@ fn run_switcher_listener(shared: Arc<Mutex<SwitcherState>>, app: tauri::AppHandl
     // rdev::listen принимает FnMut, поэтому мьютекс здесь не нужен.
     let mut word = String::new();
     let mut word_russian = false;
-    let mut shift_down = false;
+    let mut shift_keys = ShiftKeys::default();
     let mut ctrl_down = false;
     let mut alt_down = false;
     let mut meta_down = false;
-    // CapsLock учитывается только при выборе регистра буквы, но не как
-    // триггер перевода: свитчер реагирует на слова и Double Shift.
-    let mut caps_lock = initial_caps_lock();
 
     // Последнее завершённое слово (после пробела) — для Double Shift.
     let mut last_word: Option<String> = None;
@@ -555,8 +601,7 @@ fn run_switcher_listener(shared: Arc<Mutex<SwitcherState>>, app: tauri::AppHandl
                 match key {
                     Key::ShiftLeft | Key::ShiftRight => {
                         // Автоповтор зажатого Shift не должен считаться вторым нажатием.
-                        let repeat = shift_down;
-                        shift_down = true;
+                        let repeat = shift_keys.press(matches!(key, Key::ShiftLeft));
                         if !repeat {
                             let broke_sequence = shift_break;
                             shift_break = false;
@@ -614,7 +659,6 @@ fn run_switcher_listener(shared: Arc<Mutex<SwitcherState>>, app: tauri::AppHandl
                         return;
                     }
                     Key::CapsLock => {
-                        caps_lock = !caps_lock;
                         return;
                     }
                     _ => {
@@ -725,7 +769,9 @@ fn run_switcher_listener(shared: Arc<Mutex<SwitcherState>>, app: tauri::AppHandl
                 }
 
                 let russian = active_layout_is_russian();
-                match key_to_char(key, shift_down, caps_lock, russian) {
+                // Регистр — по фактическому состоянию клавиатуры Windows:
+                // буфер слова всегда совпадает с тем, что видно на экране.
+                match key_to_char(key, shift_is_held_now(), caps_lock_is_on(), russian) {
                     Some(ch) => {
                         if word.is_empty() {
                             word_russian = russian;
@@ -770,7 +816,8 @@ fn run_switcher_listener(shared: Arc<Mutex<SwitcherState>>, app: tauri::AppHandl
                 shift_break = true;
             }
             EventType::KeyRelease(key) => match key {
-                Key::ShiftLeft | Key::ShiftRight => shift_down = false,
+                Key::ShiftLeft => shift_keys.release(true),
+                Key::ShiftRight => shift_keys.release(false),
                 Key::ControlLeft | Key::ControlRight => ctrl_down = false,
                 Key::Alt | Key::AltGr => alt_down = false,
                 Key::MetaLeft | Key::MetaRight => meta_down = false,
@@ -2634,6 +2681,33 @@ mod switcher_tests {
         let fix = detect_live_layout_mistake("ghbd", false, &small, &custom_ru, &[], &[])
             .expect("custom привет must allow ghbd");
         assert_eq!(fix.corrected, "прив");
+    }
+
+    #[test]
+    fn caps_lock_inverts_shift_case_like_windows() {
+        use rdev::Key;
+
+        assert_eq!(key_to_char(Key::KeyG, false, true, false), Some('G'));
+        // CapsLock + Shift даёт строчную букву, как в Windows.
+        assert_eq!(key_to_char(Key::KeyG, true, true, false), Some('g'));
+        assert_eq!(key_to_char(Key::KeyG, false, true, true), Some('П'));
+        assert_eq!(key_to_char(Key::KeyG, true, true, true), Some('п'));
+    }
+
+    #[test]
+    fn shift_keys_track_left_and_right_separately() {
+        let mut shifts = ShiftKeys::default();
+        // Первое нажатие левого Shift — не автоповтор.
+        assert!(!shifts.press(true));
+        // Второй Shift при зажатом первом — не Double Shift.
+        assert!(shifts.press(false));
+        // Отпустили левый, правый ещё зажат:
+        shifts.release(true);
+        assert!(shifts.press(true));
+        // Отпустили оба — новое нажатие снова считается первым.
+        shifts.release(true);
+        shifts.release(false);
+        assert!(!shifts.press(false));
     }
 
     #[test]
