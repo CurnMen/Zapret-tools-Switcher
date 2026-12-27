@@ -255,6 +255,15 @@
       // to_russian === false означает, что переведённое слово английское.
       const toRussian = payload.to_russian !== false;
 
+      // Повторный Double Shift возвращает исходное слово: ту же пару
+      // в обратную сторону второй раз не предлагаем, иначе в словарь
+      // можно случайно добавить ошибочный набор.
+      const known = state.suggestions.some(
+        (item) => (item.original === original && item.translated === translated)
+          || (item.original === translated && item.translated === original)
+      );
+      if (known) return;
+
       addSwitcherSuggestion(original, translated, toRussian);
 
       showToast(`Слово «${translated}» переведено. Добавить в словарь?`, 'info', {

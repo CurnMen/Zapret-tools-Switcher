@@ -495,6 +495,50 @@ fn shift_is_held_now() -> bool {
     false
 }
 
+/// Ctrl, Alt или Win физически зажаты прямо сейчас.
+///
+/// Состояние читаем у Windows, а не копим по событиям хука: после окна UAC
+/// или экрана блокировки отпускание Ctrl может не дойти до хука, и такой
+/// «залипший» Ctrl молча отключал бы исправление до перезапуска аддона.
+#[cfg(windows)]
+fn modifiers_held_now() -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        VK_LCONTROL, VK_LMENU, VK_LWIN, VK_RCONTROL, VK_RMENU, VK_RWIN,
+    };
+
+    [
+        VK_LCONTROL,
+        VK_RCONTROL,
+        VK_LMENU,
+        VK_RMENU,
+        VK_LWIN,
+        VK_RWIN,
+    ]
+    .iter()
+    .any(|vk| key_is_held(vk.0 as i32))
+}
+
+#[cfg(not(windows))]
+fn modifiers_held_now() -> bool {
+    false
+}
+
+/// Физически зажатые Shift: (левый, правый).
+#[cfg(windows)]
+fn shift_keys_held_now() -> (bool, bool) {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{VK_LSHIFT, VK_RSHIFT};
+
+    (
+        key_is_held(VK_LSHIFT.0 as i32),
+        key_is_held(VK_RSHIFT.0 as i32),
+    )
+}
+
+#[cfg(not(windows))]
+fn shift_keys_held_now() -> (bool, bool) {
+    (false, false)
+}
+
 /// CapsLock включён прямо сейчас (младший бит — состояние переключателя).
 ///
 /// Так же не зависим от того, увидел ли хук нажатие CapsLock: состояние
@@ -538,6 +582,13 @@ impl ShiftKeys {
             self.right = false;
         }
     }
+
+    /// Сверяет флаги с фактическим состоянием: пропущенное отпускание Shift
+    /// не должно навсегда превращать следующее нажатие в автоповтор.
+    fn sync(&mut self, left: bool, right: bool) {
+        self.left = left;
+        self.right = right;
+    }
 }
 
 fn run_switcher_listener(shared: Arc<Mutex<SwitcherState>>, app: tauri::AppHandle) {
@@ -555,9 +606,6 @@ fn run_switcher_listener(shared: Arc<Mutex<SwitcherState>>, app: tauri::AppHandl
     let mut word = String::new();
     let mut word_russian = false;
     let mut shift_keys = ShiftKeys::default();
-    let mut ctrl_down = false;
-    let mut alt_down = false;
-    let mut meta_down = false;
 
     // Последнее завершённое слово (после пробела) — для Double Shift.
     let mut last_word: Option<String> = None;
@@ -611,9 +659,7 @@ fn run_switcher_listener(shared: Arc<Mutex<SwitcherState>>, app: tauri::AppHandl
                                     last_shift_press_ms,
                                     now,
                                     broke_sequence,
-                                    ctrl_down,
-                                    alt_down,
-                                    meta_down,
+                                    modifiers_held_now(),
                                 );
                                 if is_double {
                                     last_shift_press_ms = 0;
@@ -634,24 +680,12 @@ fn run_switcher_listener(shared: Arc<Mutex<SwitcherState>>, app: tauri::AppHandl
                         }
                         return;
                     }
-                    Key::ControlLeft | Key::ControlRight => {
-                        ctrl_down = true;
-                        if !suppressed {
-                            last_word = None;
-                            last_word_followed_by_space = false;
-                        }
-                        return;
-                    }
-                    Key::Alt | Key::AltGr => {
-                        alt_down = true;
-                        if !suppressed {
-                            last_word = None;
-                            last_word_followed_by_space = false;
-                        }
-                        return;
-                    }
-                    Key::MetaLeft | Key::MetaRight => {
-                        meta_down = true;
+                    Key::ControlLeft
+                    | Key::ControlRight
+                    | Key::Alt
+                    | Key::AltGr
+                    | Key::MetaLeft
+                    | Key::MetaRight => {
                         if !suppressed {
                             last_word = None;
                             last_word_followed_by_space = false;
@@ -664,6 +698,10 @@ fn run_switcher_listener(shared: Arc<Mutex<SwitcherState>>, app: tauri::AppHandl
                     _ => {
                         // Любая другая клавиша разрывает последовательность Double Shift.
                         shift_break = true;
+                        // Отпускание Shift могло потеряться (UAC, экран блокировки):
+                        // сверяем с Windows, чтобы Double Shift снова срабатывал.
+                        let (shift_left, shift_right) = shift_keys_held_now();
+                        shift_keys.sync(shift_left, shift_right);
                         // Инжектированные свитчером клавиши не должны сбрасывать
                         // ожидающее предложение об исключении.
                         if !suppressed && key != Key::Backspace {
@@ -685,8 +723,8 @@ fn run_switcher_listener(shared: Arc<Mutex<SwitcherState>>, app: tauri::AppHandl
                     return;
                 }
 
-                // С зажатыми Ctrl/Alt/Meta текст не набирается — сбрасываем буфер.
-                if ctrl_down || alt_down || meta_down {
+                // С зажатыми Ctrl/Alt/Win текст не набирается — сбрасываем буфер.
+                if modifiers_held_now() {
                     word.clear();
                     last_backspace_ms = 0;
                     return;
@@ -818,9 +856,6 @@ fn run_switcher_listener(shared: Arc<Mutex<SwitcherState>>, app: tauri::AppHandl
             EventType::KeyRelease(key) => match key {
                 Key::ShiftLeft => shift_keys.release(true),
                 Key::ShiftRight => shift_keys.release(false),
-                Key::ControlLeft | Key::ControlRight => ctrl_down = false,
-                Key::Alt | Key::AltGr => alt_down = false,
-                Key::MetaLeft | Key::MetaRight => meta_down = false,
                 Key::Backspace => backspace_down = false,
                 _ => {}
             },
@@ -1082,7 +1117,9 @@ fn custom_word_suggestion(
 ) -> Option<(String, String, bool)> {
     let original = original.trim();
     let translated = translated.trim();
-    if original.chars().count() < 3 || translated.chars().count() < 4 {
+    // Одиночные буквы не предлагаем, а короткие слова (2–3 буквы) — да:
+    // аббревиатуры вроде «тг» или «пк» тоже нужно запоминать.
+    if original.chars().count() < 2 || translated.chars().count() < 2 {
         return None;
     }
 
@@ -1130,6 +1167,30 @@ fn custom_word_suggestion(
     ))
 }
 
+/// Слово из одних букв без пробелов и знаков.
+///
+/// Перевод выделенного текста предлагаем запомнить, только если оно —
+/// одно слово: фразу в пользовательский словарь класть нельзя.
+fn is_single_word(text: &str) -> bool {
+    let text = text.trim();
+    !text.is_empty() && text.chars().all(|c| c.is_alphabetic())
+}
+
+/// Отправляет в интерфейс предложение добавить пару слов в словарь.
+fn emit_custom_word_suggestion(app: &tauri::AppHandle, suggestion: (String, String, bool)) {
+    use tauri::Emitter;
+
+    let (original, translated, to_russian) = suggestion;
+    let _ = app.emit(
+        "switcher-suggest-custom-word",
+        serde_json::json!({
+            "original": original,
+            "translated": translated,
+            "to_russian": to_russian,
+        }),
+    );
+}
+
 /// Окно между нажатиями Shift для Double Shift.
 const DOUBLE_SHIFT_WINDOW_MS: u64 = 400;
 
@@ -1141,16 +1202,12 @@ fn is_double_shift(
     last_press_ms: u64,
     now_ms: u64,
     broke_sequence: bool,
-    ctrl_down: bool,
-    alt_down: bool,
-    meta_down: bool,
+    modifiers_held: bool,
 ) -> bool {
     last_press_ms != 0
         && now_ms.saturating_sub(last_press_ms) <= DOUBLE_SHIFT_WINDOW_MS
         && !broke_sequence
-        && !ctrl_down
-        && !alt_down
-        && !meta_down
+        && !modifiers_held
 }
 
 /// Double Shift: конвертирует последнее набранное слово в другую раскладку.
@@ -1194,7 +1251,7 @@ fn trigger_double_shift(
             switcher_log("selection: терминал пропущен, Ctrl+C может прервать команду");
             return;
         }
-        convert_selected_text(suppress_until);
+        convert_selected_text(suppress_until, shared, app);
         return;
     };
 
@@ -1227,6 +1284,14 @@ fn trigger_double_shift(
     let typed_len = text.chars().count();
     let to_russian = !source_russian;
 
+    switcher_log(format!(
+        "double shift: word={} -> {} suggest={} process='{}'",
+        word_for_log(&text, cfg!(debug_assertions)),
+        word_for_log(&converted, cfg!(debug_assertions)),
+        suggestion.is_some(),
+        active_process.as_deref().unwrap_or("?"),
+    ));
+
     // Запоминаем результат: повторный Double Shift вернёт исходный вариант.
     *last_word = Some(converted);
     *last_word_russian = to_russian;
@@ -1239,16 +1304,8 @@ fn trigger_double_shift(
         let applied = replace_word(typed_len, &paste_text, has_space, to_russian);
         if !applied {
             notify_clipboard_failure(&app_worker);
-        } else if let Some((original, translated, to_russian)) = suggestion {
-            use tauri::Emitter;
-            let _ = app_worker.emit(
-                "switcher-suggest-custom-word",
-                serde_json::json!({
-                    "original": original,
-                    "translated": translated,
-                    "to_russian": to_russian,
-                }),
-            );
+        } else if let Some(suggestion) = suggestion {
+            emit_custom_word_suggestion(&app_worker, suggestion);
         }
         end_suppression(&suppress_worker, my_suppress, if applied { 150 } else { 0 });
     });
@@ -2262,8 +2319,15 @@ fn is_terminal_process(name: &str) -> bool {
 ///
 /// Выделение при вставке заменяется само, поэтому Backspace'ы не нужны.
 /// Прежнее содержимое буфера восстанавливается после вставки.
+/// Итог конвертации выделенного текста.
+struct SelectionConversion {
+    selected: String,
+    converted: String,
+    source_russian: bool,
+}
+
 #[cfg(windows)]
-fn convert_selection_blocking() -> bool {
+fn convert_selection_blocking() -> Option<SelectionConversion> {
     use enigo::{Enigo, Settings};
 
     // 1. Запоминаем буфер и очищаем его: Ctrl+C должен дать именно выделение,
@@ -2271,7 +2335,7 @@ fn convert_selection_blocking() -> bool {
     let original = win_clipboard::read_text();
     if !win_clipboard::clear() {
         switcher_log("selection: не удалось очистить буфер обмена");
-        return false;
+        return None;
     }
 
     let saved = SavedClipboard::claim(original);
@@ -2283,7 +2347,7 @@ fn convert_selection_blocking() -> bool {
     let Ok(mut enigo) = Enigo::new(&Settings::default()) else {
         switcher_log("selection: не удалось создать Enigo");
         restore(&saved);
-        return false;
+        return None;
     };
 
     // 2. Копируем выделение. Сначала Ctrl+Insert: он не превращается
@@ -2313,28 +2377,28 @@ fn convert_selection_blocking() -> bool {
         // Выделения не было — ничего не делаем.
         drop(enigo);
         restore(&saved);
-        return false;
+        return None;
     };
 
     let Some(source_russian) = detect_text_language(&selected) else {
         switcher_log("selection: текст смешанный или без букв, пропускаем");
         drop(enigo);
         restore(&saved);
-        return false;
+        return None;
     };
 
     let converted = convert_layout(&selected, !source_russian);
     if converted == selected {
         drop(enigo);
         restore(&saved);
-        return false;
+        return None;
     }
 
     if !win_clipboard::set_text(&converted) {
         switcher_log("selection: не удалось положить текст в буфер");
         drop(enigo);
         restore(&saved);
-        return false;
+        return None;
     }
     // Дальше в буфере лежит преобразованный текст: возврат прежнего
     // содержимого разрешён, только пока в буфере он.
@@ -2349,38 +2413,73 @@ fn convert_selection_blocking() -> bool {
         switcher_log("selection: буфер перехвачен, вставка отменена");
         drop(enigo);
         restore(&tail_saved);
-        return false;
+        return None;
     }
 
     // 4. Вставка поверх выделения заменяет его.
     let pasted = paste_clipboard(&mut enigo);
     drop(enigo);
     restore(&tail_saved);
-    pasted
+    pasted.then_some(SelectionConversion {
+        selected,
+        converted,
+        source_russian,
+    })
 }
 
 #[cfg(not(windows))]
-fn convert_selection_blocking() -> bool {
-    false
+fn convert_selection_blocking() -> Option<SelectionConversion> {
+    None
 }
 
 /// Запускает конвертацию выделения в фоне, чтобы не блокировать хук.
-fn convert_selected_text(suppress_until: &Arc<AtomicU64>) {
+fn convert_selected_text(
+    suppress_until: &Arc<AtomicU64>,
+    shared: &Arc<Mutex<SwitcherState>>,
+    app: &tauri::AppHandle,
+) {
     // Копирование и вставка занимают заметно больше времени, чем замена слова,
     // поэтому подавляем события хука с запасом. Внутри есть свои sleep'ы.
     let my_suppress = suppress_for(suppress_until, 1_500);
     let suppress_worker = Arc::clone(suppress_until);
+    let shared_worker = Arc::clone(shared);
+    let app_worker = app.clone();
     std::thread::spawn(move || {
-        let converted = convert_selection_blocking();
-        if !converted {
-            switcher_log("selection: выделение не преобразовано");
+        let result = convert_selection_blocking();
+        let applied = result.is_some();
+        match result {
+            Some(done) => {
+                switcher_log(format!(
+                    "selection fix: word={} -> {}",
+                    word_for_log(&done.selected, cfg!(debug_assertions)),
+                    word_for_log(&done.converted, cfg!(debug_assertions)),
+                ));
+                // Выделенное слово — такой же ручной перевод, как Double Shift
+                // по слову: предлагаем запомнить его в словаре.
+                if is_single_word(&done.selected) && is_single_word(&done.converted) {
+                    let suggestion =
+                        DICTIONARIES
+                            .get()
+                            .and_then(|d| d.as_ref())
+                            .and_then(|dicts| {
+                                let s = lock_switcher(&shared_worker);
+                                custom_word_suggestion(
+                                    &done.selected,
+                                    &done.converted,
+                                    done.source_russian,
+                                    dicts,
+                                    &s,
+                                )
+                            });
+                    if let Some(suggestion) = suggestion {
+                        emit_custom_word_suggestion(&app_worker, suggestion);
+                    }
+                }
+            }
+            None => switcher_log("selection: выделение не преобразовано"),
         }
         // Не оставляем подавление «висеть»: пользователь может печатать сразу.
-        end_suppression(
-            &suppress_worker,
-            my_suppress,
-            if converted { 150 } else { 0 },
-        );
+        end_suppression(&suppress_worker, my_suppress, if applied { 150 } else { 0 });
     });
 }
 
@@ -2959,6 +3058,62 @@ mod switcher_tests {
     }
 
     #[test]
+    fn suggests_short_unknown_word_pairs() {
+        let dicts = Dictionaries::from_sets(
+            parse_english_dictionary("hello\n"),
+            parse_russian_dictionary("привет 100\n"),
+        );
+        let state = SwitcherState {
+            enabled: true,
+            exclusions: Vec::new(),
+            word_exclusions: Vec::new(),
+            custom_dict_ru: Vec::new(),
+            custom_dict_en: Vec::new(),
+            declined_words: Vec::new(),
+            admin: true,
+        };
+
+        // Короткая аббревиатура без словаря — предлагаем запомнить.
+        let short = custom_word_suggestion("rtr", "кек", false, &dicts, &state)
+            .expect("short unknown pair should be suggested");
+        assert_eq!(short, ("rtr".to_string(), "кек".to_string(), true));
+
+        // Одиночные буквы — шум, их не предлагаем.
+        assert!(custom_word_suggestion("b", "и", false, &dicts, &state).is_none());
+        assert!(custom_word_suggestion("z", "я", false, &dicts, &state).is_none());
+    }
+
+    #[test]
+    fn selection_suggestion_needs_single_word() {
+        assert!(is_single_word("привет"));
+        assert!(is_single_word("ghbdtn"));
+        assert!(is_single_word(" Привет "));
+        // Фраза, знаки и пустая строка в словарь не годятся.
+        assert!(!is_single_word("привет мир"));
+        assert!(!is_single_word("привет,"));
+        assert!(!is_single_word(""));
+        assert!(!is_single_word("123"));
+    }
+
+    #[test]
+    fn shift_keys_sync_clears_missed_release() {
+        let mut keys = ShiftKeys::default();
+        assert!(!keys.press(true));
+        // Автоповтор зажатого Shift — не новое нажатие.
+        assert!(keys.press(true));
+        // Отпускание потерялось, но сверка с Windows его замечает.
+        keys.sync(false, false);
+        assert!(!keys.press(true));
+        // Второй Shift зажат — теперь нажатие левого считается повтором.
+        keys.sync(false, true);
+        assert!(keys.press(true));
+        keys.release(true);
+        assert!(keys.press(false));
+        keys.release(false);
+        assert!(!keys.press(false));
+    }
+
+    #[test]
     fn reads_old_config_without_switcher_fields() {
         // Конфиг, записанный до появления настроек свитчера.
         let parsed: Config =
@@ -3059,24 +3214,22 @@ mod double_shift_tests {
 
     #[test]
     fn accepts_second_press_within_window() {
-        assert!(is_double_shift(1_000, 1_000, false, false, false, false));
-        assert!(is_double_shift(1_000, 1_400, false, false, false, false));
+        assert!(is_double_shift(1_000, 1_000, false, false));
+        assert!(is_double_shift(1_000, 1_400, false, false));
     }
 
     #[test]
     fn rejects_slow_second_press_and_first_press() {
-        assert!(!is_double_shift(1_000, 1_401, false, false, false, false));
+        assert!(!is_double_shift(1_000, 1_401, false, false));
         // Ноль — нажатий ещё не было: первое нажатие двойным не считается.
-        assert!(!is_double_shift(0, 1_000, false, false, false, false));
+        assert!(!is_double_shift(0, 1_000, false, false));
     }
 
     #[test]
     fn rejects_when_sequence_was_broken_or_modifier_held() {
         // Другая клавиша или колесо между нажатиями.
-        assert!(!is_double_shift(1_000, 1_100, true, false, false, false));
-        assert!(!is_double_shift(1_000, 1_100, false, true, false, false));
-        assert!(!is_double_shift(1_000, 1_100, false, false, true, false));
-        assert!(!is_double_shift(1_000, 1_100, false, false, false, true));
+        assert!(!is_double_shift(1_000, 1_100, true, false));
+        assert!(!is_double_shift(1_000, 1_100, false, true));
     }
 }
 
